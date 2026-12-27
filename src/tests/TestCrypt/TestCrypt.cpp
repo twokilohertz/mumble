@@ -10,6 +10,10 @@
 #include "Timer.h"
 #include "Utils.h"
 #include "crypto/CryptStateOCB2.h"
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <span>
 #include <string>
 
 class TestCrypt : public QObject {
@@ -20,6 +24,7 @@ private slots:
 	void testvectors();
 	void authcrypt();
 	void xexstarAttack();
+	void longForgeryAttack();
 	void ivrecovery();
 	void reverserecovery();
 	void tamper();
@@ -272,6 +277,79 @@ void TestCrypt::xexstarAttack() {
 	// Actual content should have been changed such that the critical block is no longer all 0.
 	QCOMPARE(src[0], static_cast< unsigned char >(0));
 	QCOMPARE(decrypted[0], static_cast< unsigned char >(1));
+}
+
+// ePrint 2018/1040 section 4.2: an earlier-block XOR sum cancels from the
+// checksum but remains in tmp, bypassing Mumble's receiver filter.
+void TestCrypt::longForgeryAttack() {
+	using Block = std::array< unsigned char, AES_BLOCK_SIZE >;
+
+	const Block rawkey = { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+						   0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f };
+	const Block nonce  = {
+		0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00
+	};
+	std::string rawkey_str(reinterpret_cast< const char * >(rawkey.data()), rawkey.size());
+	std::string nonce_str(reinterpret_cast< const char * >(nonce.data()), nonce.size());
+	CryptStateOCB2 cs;
+	QVERIFY(cs.setKey(rawkey_str, nonce_str, nonce_str));
+
+	// M1 is the nonzero sum S, M2 = len(0^128), and M3 is the known final block.
+	std::array< unsigned char, 3 * AES_BLOCK_SIZE > src{};
+	std::span< unsigned char, AES_BLOCK_SIZE > m1 = std::span(src).first< AES_BLOCK_SIZE >();
+	std::span< unsigned char, AES_BLOCK_SIZE > m2 = std::span(src).subspan< AES_BLOCK_SIZE, AES_BLOCK_SIZE >();
+	std::span< unsigned char, AES_BLOCK_SIZE > m3 = std::span(src).last< AES_BLOCK_SIZE >();
+	for (std::size_t i = 0; i < m1.size(); ++i) {
+		m1[i] = static_cast< unsigned char >(i + 1);
+		m2[i] = 0;
+		m3[i] = 42;
+	}
+	m2.back() = static_cast< unsigned char >(AES_BLOCK_SIZE * 8);
+
+	// Disable the sender mitigation to model an old sender; the sample
+	// ciphertext is still written when the pattern check reports failure.
+	std::array< unsigned char, 3 * AES_BLOCK_SIZE > encrypted{};
+	Block enctag{};
+	QVERIFY(!cs.ocb_encrypt(src.data(), encrypted.data(), 3 * AES_BLOCK_SIZE, nonce.data(), enctag.data(), false));
+
+	// Section 4.2 forgery: C'1 = C1, C'2 = M1 XOR C2 XOR M2, T' = M3 XOR C3.
+	// Truncate to C'1 || C'2; only the first three bytes of T' go on the wire.
+	const std::span< const unsigned char, AES_BLOCK_SIZE > c1 = std::span(encrypted).first< AES_BLOCK_SIZE >();
+	const std::span< const unsigned char, AES_BLOCK_SIZE > c2 =
+		std::span(encrypted).subspan< AES_BLOCK_SIZE, AES_BLOCK_SIZE >();
+	const std::span< const unsigned char, AES_BLOCK_SIZE > c3 = std::span(encrypted).last< AES_BLOCK_SIZE >();
+	std::array< unsigned char, 2 * AES_BLOCK_SIZE > forged{};
+	std::span< unsigned char, AES_BLOCK_SIZE > forgedC1 = std::span(forged).first< AES_BLOCK_SIZE >();
+	std::span< unsigned char, AES_BLOCK_SIZE > forgedC2 = std::span(forged).last< AES_BLOCK_SIZE >();
+	Block forged_tag{};
+	std::ranges::copy(c1, forgedC1.begin());
+	for (std::size_t i = 0; i < m1.size(); ++i) {
+		forgedC2[i]   = m1[i] ^ c2[i] ^ m2[i];
+		forged_tag[i] = m3[i] ^ c3[i];
+	}
+
+	std::array< unsigned char, 2 * AES_BLOCK_SIZE > decrypted{};
+	Block dectag{};
+	// The raw Boolean is the pattern filter; wire-tag verification is in decrypt().
+	cs.ocb_decrypt(forged.data(), decrypted.data(), 2 * AES_BLOCK_SIZE, nonce.data(), dectag.data());
+	// M1 cancels from the checksum, so the full tag matches. It remains in tmp,
+	// which is the block examined by the vulnerable receiver filter.
+	QVERIFY(dectag == forged_tag);
+
+	// Mumble's wire format is nonce byte || tag[0..2] || ciphertext.
+	std::array< unsigned char, 2 * AES_BLOCK_SIZE + 4 > packet{};
+	packet[0] = nonce[0];
+	std::ranges::copy(std::span(forged_tag).first< 3 >(), packet.begin() + 1);
+	std::ranges::copy(forged, packet.begin() + 4);
+
+	// Start immediately before the sample nonce, modeling delivery of the
+	// forgery before the original packet. A secure receiver must reject it.
+	std::string initial_nonce = nonce_str;
+	initial_nonce[0]          = static_cast< char >(nonce[0] - 1);
+	CryptStateOCB2 receiver;
+	QVERIFY(receiver.setKey(rawkey_str, nonce_str, initial_nonce));
+	std::array< unsigned char, 2 * AES_BLOCK_SIZE > packet_plain{};
+	QVERIFY(!receiver.decrypt(packet.data(), packet_plain.data(), 2 * AES_BLOCK_SIZE + 4));
 }
 
 void TestCrypt::tamper() {
